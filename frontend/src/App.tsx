@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createPublicClient,
   createWalletClient,
@@ -51,9 +51,222 @@ const publicClient = createPublicClient({
   ),
 });
 
-// eth_getLogs chunk size must stay under the strictest endpoint cap
-// (thirdweb: max 1000 blocks per request). 900 keeps every fallback valid.
-const LOG_CHUNK = 900n;
+// --- eth_getLogs walks (activity feed + shelf mint days) ------------------
+// The shared publicClient's fallback transport retries the whole endpoint
+// chain up to 3 times and surfaces only the last endpoint's error. Under
+// public-RPC rate limiting that turned every getLogs into ~12s of
+// penalty-box waits and hid whether a failure was a range cap or a
+// throttle — combined with the old fixed 900-block sequential walk (~400
+// chunks to collect 15 sparse activity rows at BSC's ~0.45s block time)
+// and a 60s refresh spawning overlapping scans, the activity feed never
+// settled on the live site (perpetual "Loading…", QA 2026-12-07).
+//
+// The walks below therefore try endpoints explicitly, one pass each, with
+// per-endpoint segment sizes (publicnode allows 50,000-block ranges;
+// thirdweb caps at 1,000), throttle backoff per endpoint, a hard deadline,
+// and progressive rendering. The UI always reaches rows or the explicit
+// error state.
+const MIN_SEGMENT = 900n;
+const SCAN_DEADLINE_MS = 45_000;
+const DEADLINE_ERR = "log scan deadline exceeded";
+
+function makeLogClient(url: string) {
+  return createPublicClient({
+    chain: CHAIN,
+    transport: http(url, { timeout: 10_000, retryCount: 0 }),
+  });
+}
+type LogClient = ReturnType<typeof makeLogClient>;
+
+// JSON-RPC batch variant for the activity enumeration reads: same-tick
+// eth_calls ride in one HTTP request, which public-RPC rate limiters count
+// once — verified live 2026-12-07 (10 calls in ~0.2s from a network whose
+// single calls were being 429-throttled).
+function makeBatchClient(url: string) {
+  return createPublicClient({
+    chain: CHAIN,
+    transport: http(url, { timeout: 10_000, retryCount: 0, batch: true }),
+  });
+}
+
+type LogEndpoint = {
+  client: LogClient;
+  batchClient: LogClient;
+  maxSeg: bigint;
+  throttledUntil: number;
+  throttleStreak: number;
+};
+
+// Learned caps/throttles persist across walks (module state): a range cap
+// or throttle discovered by one scan is respected by the next. Both
+// publicnode hosts cap eth_getLogs ranges at 10,000 blocks but throttle
+// independently, so when one rate-limits the other usually still serves —
+// verified live 2026-12-07 while bsc-rpc was rate-limiting this network
+// and bsc answered normally.
+const logEndpoints: LogEndpoint[] = [
+  { url: "https://bsc-rpc.publicnode.com", maxSeg: 9_500n },
+  { url: "https://bsc.publicnode.com", maxSeg: 9_500n },
+  { url: "https://56.rpc.thirdweb.com", maxSeg: 900n },
+  { url: "https://bsc-dataseed.binance.org", maxSeg: 900n },
+  { url: "https://bsc-dataseed4.bnbchain.org", maxSeg: 900n },
+].map(({ url, maxSeg }) => ({
+  client: makeLogClient(url),
+  batchClient: makeBatchClient(url),
+  maxSeg,
+  throttledUntil: 0,
+  throttleStreak: 0,
+}));
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function errorText(e: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = e;
+  for (let i = 0; i < 5 && cur; i++) {
+    if (cur instanceof Error) {
+      parts.push(cur.message);
+      cur = (cur as { cause?: unknown }).cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  return parts.join(" | ");
+}
+
+function isRangeError(e: unknown): boolean {
+  return /maximum block range|number of requested blocks|log response size|block range/i.test(
+    errorText(e)
+  );
+}
+
+function isRateLimitError(e: unknown): boolean {
+  return (
+    /rate limit|limit exceeded|exceeds defined limit|too many requests|status: 429/i.test(
+      errorText(e)
+    ) && !isRangeError(e)
+  );
+}
+
+// Run one segment's getLogs calls in parallel, bounded by the walk
+// deadline. The race guarantees the walk settles even if a transport hangs
+// past its own timeout; the orphaned request dies on its transport timeout
+// without blocking the UI.
+async function fetchSegmentLogs(
+  deadline: number,
+  calls: Array<() => Promise<unknown>>
+): Promise<unknown[]> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error(DEADLINE_ERR);
+  return Promise.race([
+    Promise.all(calls.map((c) => c())),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(DEADLINE_ERR)), remaining)
+    ),
+  ]);
+}
+
+// Latest block via the log endpoints, deadline-bounded (the walk deadline
+// alone cannot bound a hanging head read).
+async function latestBlock(): Promise<bigint> {
+  const deadline = Date.now() + 12_000;
+  let lastErr: unknown;
+  for (const ep of logEndpoints) {
+    try {
+      const [n] = await fetchSegmentLogs(deadline, [() => ep.client.getBlockNumber()]);
+      return n as bigint;
+    } catch (e) {
+      if (e instanceof Error && e.message === DEADLINE_ERR) break;
+      lastErr = e;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("could not read latest block");
+}
+
+type SegmentCalls = (
+  client: LogClient,
+  from: bigint,
+  to: bigint
+) => Array<() => Promise<unknown>>;
+
+// Fetch one backwards segment ending at `to`. Tries endpoints in order,
+// skipping throttled ones; a range rejection shrinks that endpoint's
+// segment and retries it; a rate limit throttles that endpoint (backoff
+// doubling per consecutive throttle) and moves on. Returns null when every
+// endpoint failed this round. Throws only DEADLINE_ERR.
+async function fetchSegment(
+  to: bigint,
+  deadline: number,
+  makeCalls: SegmentCalls
+): Promise<{ from: bigint; results: unknown[] } | null> {
+  for (const ep of logEndpoints) {
+    if (Date.now() < ep.throttledUntil) continue;
+    for (let shrink = 0; shrink < 3; shrink++) {
+      const from =
+        to - ep.maxSeg + 1n < DAILYFEST_START_BLOCK
+          ? DAILYFEST_START_BLOCK
+          : to - ep.maxSeg + 1n;
+      try {
+        const results = await fetchSegmentLogs(deadline, makeCalls(ep.client, from, to));
+        ep.throttleStreak = 0;
+        return { from, results };
+      } catch (e) {
+        if (e instanceof Error && e.message === DEADLINE_ERR) throw e;
+        if (isRangeError(e) && ep.maxSeg > MIN_SEGMENT) {
+          ep.maxSeg = ep.maxSeg / 2n < MIN_SEGMENT ? MIN_SEGMENT : ep.maxSeg / 2n;
+          continue;
+        }
+        if (isRateLimitError(e)) {
+          ep.throttleStreak++;
+          ep.throttledUntil =
+            Date.now() + Math.min(4_000 * 2 ** (ep.throttleStreak - 1), 12_000);
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+// Walk backwards from `latest`, newest segment first, invoking onSegment
+// with each segment's log results. When every endpoint fails a round, the
+// walk waits for the earliest throttle expiry and retries (bounded rounds,
+// bounded by the deadline). failed=true means the walk gave up before
+// reaching the festival start block or stopWhen().
+async function walkBackLogs(opts: {
+  latest: bigint;
+  makeCalls: SegmentCalls;
+  onSegment: (results: unknown[]) => void;
+  stopWhen: () => boolean;
+}): Promise<{ failed: boolean }> {
+  const deadline = Date.now() + SCAN_DEADLINE_MS;
+  let to = opts.latest;
+  let nullRounds = 0;
+  while (to >= DAILYFEST_START_BLOCK && !opts.stopWhen()) {
+    let seg: { from: bigint; results: unknown[] } | null;
+    try {
+      seg = await fetchSegment(to, deadline, opts.makeCalls);
+    } catch (e) {
+      if (e instanceof Error && e.message === DEADLINE_ERR) return { failed: true };
+      throw e;
+    }
+    if (seg === null) {
+      nullRounds++;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || nullRounds >= 5) return { failed: true };
+      const soonest = Math.min(...logEndpoints.map((ep) => ep.throttledUntil));
+      await sleep(Math.min(Math.max(soonest - Date.now(), 500), remaining, 6_000));
+      continue;
+    }
+    nullRounds = 0;
+    opts.onSegment(seg.results);
+    if (seg.from === DAILYFEST_START_BLOCK) break;
+    to = seg.from - 1n;
+  }
+  return { failed: false };
+}
 
 // The contract stores the streak as of the last mint; a streak whose last
 // mint was before yesterday has already ended (the next mint restarts at
@@ -96,97 +309,227 @@ type MintLog = {
 };
 type BadgeLog = { user: string; tier: number; tokenId: bigint; blockNumber: bigint };
 type ActivityRow =
-  | { kind: "dish"; block: bigint; user: string; dishIndex: number; streak: bigint }
-  | { kind: "badge"; block: bigint; user: string; tier: number };
+  | { kind: "dish"; tokenId: bigint; user: string; dishIndex: number; streak: bigint }
+  | { kind: "badge"; tokenId: bigint; user: string; tier: number };
 
 // Scan DishMinted logs for one user, walking backwards from the latest
-// block in LOG_CHUNK steps. Stops early once `expected` logs (the user's
-// lifetime mint count) are found, so the earliest day per dish is exact.
-// Best-effort decoration for the shelf: returns whatever was found if a
-// chunk fails; shelf membership itself comes from hasDish reads.
+// block. Stops early once `expected` logs (the user's lifetime mint count)
+// are found, so the earliest day per dish is exact. Best-effort decoration
+// for the shelf: returns whatever was found if the walk fails or hits its
+// deadline; shelf membership itself comes from hasDish reads.
 async function scanUserMintLogs(user: Address, expected: number): Promise<MintLog[]> {
   if (expected <= 0) return [];
-  const latest = await publicClient.getBlockNumber();
-  const MAX_CHUNKS = 3000;
+  const latest = await latestBlock();
   const out: MintLog[] = [];
-  let to = latest;
-  let chunks = 0;
-  while (to >= DAILYFEST_START_BLOCK && out.length < expected && chunks < MAX_CHUNKS) {
-    const from = to - LOG_CHUNK + 1n < DAILYFEST_START_BLOCK ? DAILYFEST_START_BLOCK : to - LOG_CHUNK + 1n;
-    try {
-      const logs = await publicClient.getLogs({
-        address: DAILYFEST_ADDRESS,
-        event: dishMintedEvent,
-        args: { user },
-        fromBlock: from,
-        toBlock: to,
-      });
-      for (const l of logs as unknown as Array<{ args: MintLog; blockNumber: bigint }>) {
+  await walkBackLogs({
+    latest,
+    makeCalls: (client, from, to) => [
+      () =>
+        client.getLogs({
+          address: DAILYFEST_ADDRESS,
+          event: dishMintedEvent,
+          args: { user },
+          fromBlock: from,
+          toBlock: to,
+        }),
+    ],
+    onSegment: ([logs]) => {
+      for (const l of logs as Array<{ args: MintLog; blockNumber: bigint }>) {
         out.push({ ...l.args, blockNumber: l.blockNumber });
       }
-    } catch {
-      break;
-    }
-    if (from === DAILYFEST_START_BLOCK) break;
-    to = from - 1n;
-    chunks++;
-  }
+    },
+    stopWhen: () => out.length >= expected,
+  });
   return out;
 }
 
-// Scan recent activity (both events), walking backwards from the latest
-// block until enough rows are found or the chunk budget runs out.
-// A failed chunk with zero rows collected is an error (the UI must say
-// "couldn't load", never the false "no mints yet"); partial rows are
-// returned as-is because they are truthful, just shorter.
-async function scanRecentActivity(want = 15): Promise<ActivityRow[]> {
-  const latest = await publicClient.getBlockNumber();
-  const MAX_CHUNKS = 400;
-  const rows: ActivityRow[] = [];
-  let to = latest;
-  let chunks = 0;
-  let failed = false;
-  while (to >= DAILYFEST_START_BLOCK && rows.length < want && chunks < MAX_CHUNKS) {
-    const from = to - LOG_CHUNK + 1n < DAILYFEST_START_BLOCK ? DAILYFEST_START_BLOCK : to - LOG_CHUNK + 1n;
+// Read one batch of eth_calls through the log endpoints, one pass each
+// (the shared publicClient's fallback retries the whole chain up to 3
+// times, which under throttling stretched 31 reads to ~27s; single-pass
+// endpoint rotation settles in seconds). Rate limits throttle the endpoint
+// for later batches/walks. Throws only DEADLINE_ERR or when every endpoint
+// failed the batch.
+async function readBatch(
+  calls: Array<(client: LogClient) => Promise<unknown>>,
+  deadline: number
+): Promise<unknown[]> {
+  for (const ep of logEndpoints) {
+    if (Date.now() < ep.throttledUntil) continue;
     try {
-      const [dishLogs, badgeLogs] = await Promise.all([
-        publicClient.getLogs({
-          address: DAILYFEST_ADDRESS,
-          event: dishMintedEvent,
-          fromBlock: from,
-          toBlock: to,
-        }),
-        publicClient.getLogs({
-          address: DAILYFEST_ADDRESS,
-          event: badgeClaimedEvent,
-          fromBlock: from,
-          toBlock: to,
-        }),
-      ]);
-      for (const l of dishLogs as unknown as Array<{ args: MintLog; blockNumber: bigint }>) {
-        rows.push({
-          kind: "dish",
-          block: l.blockNumber,
-          user: l.args.user,
-          dishIndex: Number(l.args.dishIndex),
-          streak: l.args.streak,
-        });
+      const results = await fetchSegmentLogs(
+        deadline,
+        calls.map((c) => () => c(ep.batchClient))
+      );
+      ep.throttleStreak = 0;
+      return results;
+    } catch (e) {
+      if (e instanceof Error && e.message === DEADLINE_ERR) throw e;
+      if (isRateLimitError(e)) {
+        ep.throttleStreak++;
+        ep.throttledUntil =
+          Date.now() + Math.min(4_000 * 2 ** (ep.throttleStreak - 1), 12_000);
       }
-      for (const l of badgeLogs as unknown as Array<{ args: BadgeLog; blockNumber: bigint }>) {
-        rows.push({ kind: "badge", block: l.blockNumber, user: l.args.user, tier: Number(l.args.tier) });
-      }
-    } catch {
-      failed = true;
-      break;
     }
-    if (from === DAILYFEST_START_BLOCK) break;
-    to = from - 1n;
-    chunks++;
   }
+  throw new Error("activity enumeration failed on all endpoints");
+}
+
+// Primary activity path: enumerate the newest tokens directly. Token ids
+// are sequential across dishes and badges (every mint/claim creates exactly
+// one token), tokens are soulbound (owner == minter), and tokenURI
+// metadata is generated on-chain (Kind/Dish/Day/Streak-at-mint for dishes,
+// Kind/Tier for badges) — so the last `want` tokens are exactly the `want`
+// most recent activity rows, in order. That is ~31 batched eth_calls
+// instead of hundreds of eth_getLogs segments, which settles in seconds
+// even when public RPCs throttle getLogs (the perpetual-Loading defect).
+// The event walk below remains as fallback if enumeration ever fails.
+async function enumerateRecentActivity(want: number): Promise<ActivityRow[]> {
+  const deadline = Date.now() + 30_000;
+  const [total] = await readBatch(
+    [
+      (client) =>
+        client.readContract({
+          address: DAILYFEST_ADDRESS,
+          abi: dailyFestAbi,
+          functionName: "totalMinted",
+        }),
+    ],
+    deadline
+  );
+  const n = Number(total as bigint);
+  if (n === 0) return [];
+  const ids: number[] = [];
+  for (let id = Math.max(0, n - want); id < n; id++) ids.push(id);
+  const rows: ActivityRow[] = [];
+  // Batches of 5 tokens (10 reads per JSON-RPC batch request) — three
+  // requests total for 15 rows.
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const results = await readBatch(
+      batch.flatMap((id) => [
+        (client: LogClient) =>
+          client.readContract({
+            address: DAILYFEST_ADDRESS,
+            abi: dailyFestAbi,
+            functionName: "ownerOf",
+            args: [BigInt(id)],
+          }),
+        (client: LogClient) =>
+          client.readContract({
+            address: DAILYFEST_ADDRESS,
+            abi: dailyFestAbi,
+            functionName: "tokenURI",
+            args: [BigInt(id)],
+          }),
+      ]),
+      deadline
+    );
+    batch.forEach((id, j) => {
+      rows.push(
+        activityRowFromToken(BigInt(id), results[j * 2] as string, results[j * 2 + 1] as string)
+      );
+    });
+  }
+  return rows.sort((a, b) => (b.tokenId > a.tokenId ? 1 : -1));
+}
+
+function activityRowFromToken(tokenId: bigint, owner: string, uri: string): ActivityRow {
+  const prefix = "data:application/json;base64,";
+  if (!uri.startsWith(prefix)) throw new Error("unexpected tokenURI format");
+  const json = new TextDecoder().decode(
+    Uint8Array.from(atob(uri.slice(prefix.length)), (c) => c.charCodeAt(0))
+  );
+  const meta = JSON.parse(json) as {
+    attributes?: Array<{ trait_type: string; value: string | number }>;
+  };
+  const attr = (name: string) => meta.attributes?.find((a) => a.trait_type === name)?.value;
+  const kind = attr("Kind");
+  if (kind === "Dish") {
+    const dishIndex = DISHES.findIndex((d) => d.name === attr("Dish"));
+    const streak = attr("Streak at mint");
+    if (dishIndex < 0 || typeof streak !== "number") {
+      throw new Error("dish metadata incomplete");
+    }
+    return { kind: "dish", tokenId, user: owner, dishIndex, streak: BigInt(streak) };
+  }
+  if (kind === "Badge") {
+    const tier = BADGE_TIERS.find((t) => t.name === attr("Tier"))?.tier;
+    if (!tier) throw new Error("badge metadata incomplete");
+    return { kind: "badge", tokenId, user: owner, tier };
+  }
+  throw new Error("unknown token kind");
+}
+
+// Fallback activity path: scan DishMinted + BadgeClaimed logs (one combined
+// getLogs call per segment), walking backwards from the latest block until
+// enough rows are found. Rows stream to onProgress as segments land, so
+// today's mints render within seconds even when throttled endpoints stretch
+// the full walk. A walk that fails with zero rows collected is an error
+// (the UI must say "couldn't load", never the false "no mints yet");
+// partial rows are returned as-is because they are truthful, just shorter.
+async function scanRecentActivityByLogs(
+  want = 15,
+  onProgress?: (rows: ActivityRow[]) => void
+): Promise<ActivityRow[]> {
+  const latest = await latestBlock();
+  const rows: ActivityRow[] = [];
+  const sorted = () =>
+    rows
+      .slice()
+      .sort((a, b) => (b.tokenId > a.tokenId ? 1 : b.tokenId < a.tokenId ? -1 : 0))
+      .slice(0, want);
+  const { failed } = await walkBackLogs({
+    latest,
+    makeCalls: (client, from, to) => [
+      () =>
+        client.getLogs({
+          address: DAILYFEST_ADDRESS,
+          events: [dishMintedEvent, badgeClaimedEvent],
+          fromBlock: from,
+          toBlock: to,
+        }),
+    ],
+    onSegment: ([logs]) => {
+      for (const l of logs as Array<{ eventName: string; args: MintLog & BadgeLog }>) {
+        if (l.eventName === "DishMinted") {
+          rows.push({
+            kind: "dish",
+            tokenId: l.args.tokenId,
+            user: l.args.user,
+            dishIndex: Number(l.args.dishIndex),
+            streak: l.args.streak,
+          });
+        } else if (l.eventName === "BadgeClaimed") {
+          rows.push({
+            kind: "badge",
+            tokenId: l.args.tokenId,
+            user: l.args.user,
+            tier: Number(l.args.tier),
+          });
+        }
+      }
+      onProgress?.(sorted());
+    },
+    stopWhen: () => rows.length >= want,
+  });
   if (failed && rows.length === 0) {
     throw new Error("activity scan failed");
   }
-  return rows.sort((a, b) => (b.block > a.block ? 1 : b.block < a.block ? -1 : 0)).slice(0, want);
+  return sorted();
+}
+
+// Recent activity: token enumeration first (deadline-bounded), event-log
+// walk as fallback. Either path settles into rows or throws into the UI's
+// explicit error state — never perpetual loading.
+async function scanRecentActivity(
+  want = 15,
+  onProgress?: (rows: ActivityRow[]) => void
+): Promise<ActivityRow[]> {
+  try {
+    return await enumerateRecentActivity(want);
+  } catch {
+    return scanRecentActivityByLogs(want, onProgress);
+  }
 }
 
 type MineState = {
@@ -379,19 +722,36 @@ export default function App() {
     }
   }, []);
 
+  // One activity scan at a time: the 60s refresh must not spawn overlapping
+  // scans that compete for the same RPC rate-limit budget (the overlap was
+  // half of the perpetual-Loading defect — scans kept each other throttled).
+  // A refresh requested mid-scan reruns once when the scan settles, so a
+  // post-mint refresh still lands promptly.
+  const actInFlight = useRef(false);
+  const actRerun = useRef(false);
   const loadActivity = useCallback(async () => {
     if (!DAILYFEST_DEPLOYED) {
       setActLoading(false);
       return;
     }
+    if (actInFlight.current) {
+      actRerun.current = true;
+      return;
+    }
+    actInFlight.current = true;
     setActLoading(true);
     setActError(false);
     try {
-      setActivity(await scanRecentActivity(15));
+      setActivity(await scanRecentActivity(15, (rows) => setActivity(rows)));
     } catch {
       setActError(true);
     } finally {
+      actInFlight.current = false;
       setActLoading(false);
+      if (actRerun.current) {
+        actRerun.current = false;
+        void loadActivity();
+      }
     }
   }, []);
 
@@ -506,7 +866,9 @@ export default function App() {
   useEffect(() => {
     loadStats();
     loadLeaderboard();
-    loadActivity();
+    // Start the activity scan after the leaderboard burst so the two do not
+    // compete for the same RPC rate-limit budget on first paint.
+    const startActivity = setTimeout(() => loadActivity(), 1_500);
     // Keep a page left open across the UTC midnight rollover truthful:
     // refresh totals/dish, leaderboard and activity every minute.
     const t = setInterval(() => {
@@ -514,7 +876,10 @@ export default function App() {
       loadLeaderboard();
       loadActivity();
     }, 60_000);
-    return () => clearInterval(t);
+    return () => {
+      clearTimeout(startActivity);
+      clearInterval(t);
+    };
   }, [loadStats, loadLeaderboard, loadActivity]);
 
   useEffect(() => {
@@ -973,7 +1338,7 @@ export default function App() {
           <div className="card">
             {activity.map((a, i) =>
               a.kind === "dish" ? (
-                <div className="act-row" key={`d-${a.block}-${i}`}>
+                <div className="act-row" key={`d-${a.tokenId}`}>
                   <img src={dishImage(DISHES[a.dishIndex].slug)} alt={DISHES[a.dishIndex].name} />
                   <span>
                     {short(a.user)} minted <strong>{DISHES[a.dishIndex].name}</strong>
@@ -981,7 +1346,7 @@ export default function App() {
                   <span className="badge">streak {a.streak.toString()}</span>
                 </div>
               ) : (
-                <div className="act-row" key={`b-${a.block}-${i}`}>
+                <div className="act-row" key={`b-${a.tokenId}`}>
                   <img
                     src={dishImage(BADGE_TIERS[a.tier - 1].slug)}
                     alt={BADGE_TIERS[a.tier - 1].name}
