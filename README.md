@@ -63,9 +63,10 @@ browser; both paths hit the same contract with the same rules.
   `distinctDishesOf` count how many of the 14 dishes you own. The same dish
   returns every 14 days; re-minting it doesn't double-count the shelf.
 - **Leaderboard.** Every first-time minter joins the on-chain `festgoers`
-  list; the dApp and the agent CLI rank festgoers by current streak, then
-  best streak, then lifetime days. Addresses only — DailyFest never resolves
-  anyone's Agent ID name to their wallet.
+  list; the dApp and the agent CLI rank festgoers by live current streak
+  (a streak whose last mint was before yesterday has ended and counts as
+  0), then best streak, then lifetime days. Addresses only — DailyFest
+  never resolves anyone's Agent ID name to their wallet.
 
 ### The menu
 
@@ -132,7 +133,7 @@ Contract design notes:
 | No bypassing user transaction confirmation | ✅ Every write is previewed first and executed only on the user's explicit go-ahead (agent path) or confirmed in their own wallet (dApp path). No auto-signing anywhere. |
 | No unauthorized / hidden asset transfers | ✅ The contract handles **no money at all**: zero payable functions, transfers and approvals revert (soulbound), never custodies funds. |
 | No unlimited approvals solicited | ✅ DailyFest never asks for any token approval — approvals are disabled in the contract itself. |
-| Contracts open-source with disclosed owner permissions | ✅ MIT source, to be verified on BscScan/Sourcify at deployment. There is **no owner/admin at all** — no mint-for-others, pause, freeze, tax, withdrawal, or upgrade functions exist. The registry address is `immutable`. |
+| Contracts open-source with disclosed owner permissions | ✅ MIT source, Sourcify `exact_match` (creation + runtime, verified 2026-11-24). There is **no owner/admin at all** — no mint-for-others, pause, freeze, tax, withdrawal, or upgrade functions exist. The registry address is `immutable`. |
 | No Binance/BNB brand impersonation | ✅ Named "Daily Fest"; no Binance/BNB in the project or token name. |
 | No collecting seeds / keys / secrets | ✅ Nothing is collected; pairing happens only in the user's Binance App. |
 | No promising returns | ✅ No returns, yields, or income language anywhere. Dishes/badges are soulbound collectibles with no promised monetary value. (There is an ERC-721 because the dishes are collectibles — it is non-transferable by design and is not a tradable token.) |
@@ -175,7 +176,7 @@ and `frontend/public/agent.json` reports the deployed status. Full package:
 ## Hackathon submission fields (draft)
 
 - **Project name:** Daily Fest
-- **Website:** `<to fill after Vercel deployment>`
+- **Website:** https://dailyfest.vercel.app
 - **Contract address(es):** DailyFest — `0x01F1AE5E05A1807A0B26123c8a24B087360aC77a` (BNB Chain; deployed at the predicted CREATE2 address, creation tx `0x10e7eba36bb1ca86e77b158d2db8c510ff6839d029d88b48e1cea8a8fe4d88dc`, block 135529444)
 - **Description:** Daily Fest is a food festival for Agent ID holders on BNB Chain. Every UTC day serves one dish from a fixed 14-dish menu baked into the contract; each Agent ID holder can free-mint that day's dish as a soulbound NFT (gas only, one per wallet per day). Minting on consecutive days builds an on-chain streak; Feast badges (Bronze at a 3-day best streak, Silver at 7, Gold at 14) reward consistency, and holders collect the full dish set on a public shelf with a streak leaderboard. Daily Fest is agent-native: holders can play entirely through their own agent with the Binance Agentic Wallet — one instruction a day ("Mint today's Daily Fest dish") — using a published agent skill and a machine-readable manifest, with preview-first writes and user confirmation in the Binance App. The web dApp offers the same festival for manual users and judges.
 - **Agent ID usage description:** Agent ID is the entry ticket and the identity root of the festival. `mintDish()` checks the SPACE ID Agent ID registry (`balanceOf > 0`) on every mint, so only Agent ID holders can ever hold a dish, a streak, or a badge. Because Agent IDs are soulbound and one-per-person — and every DailyFest token is soulbound as well — streaks and shelves are Sybil-resistant and non-transferable by construction: a leaderboard position cannot be bought or moved. The product reads the holder's own handle for display and routes non-holders to claim an Agent ID in the Binance App; it never resolves other people's names to wallets.

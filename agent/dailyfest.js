@@ -22,9 +22,12 @@
  * - Value is always 0. The DailyFest contract has no payable functions, no
  *   transfers and no approvals, so allowance/authority changes in any preview
  *   MUST be empty — this script prints them and warns if they are not.
- * - The contract address is a PREDICTED CREATE2 address. Until code exists
- *   there, every write path refuses with a "not deployed yet" message and
- *   never calls baw.
+ * - The contract is DEPLOYED at the CREATE2 address below. As a safety
+ *   gate, every write path still checks eth_getCode first and refuses with
+ *   a "not deployed" message (never calling baw) if no code exists there.
+ * - RPC reads use plain fetch JSON-RPC (batched where a command reads many
+ *   rows): the ethers JsonRpcProvider transport times out through some
+ *   egress proxies while plain fetch succeeds (found 2026-12-07 QA).
  */
 "use strict";
 
@@ -37,7 +40,7 @@ const { ethers } = require("ethers");
 // ---------------------------------------------------------------- constants
 
 const CHAIN_ID = 56;
-const DAILYFEST = "0x01F1AE5E05A1807A0B26123c8a24B087360aC77a"; // predicted CREATE2 — verify deployment before writing
+const DAILYFEST = "0x01F1AE5E05A1807A0B26123c8a24B087360aC77a"; // deployed CREATE2 address — code presence re-verified before writing
 const REGISTRY = "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F";
 const BSCSCAN = "https://bscscan.com";
 
@@ -53,10 +56,11 @@ const BADGE_TIERS = [
 ];
 
 const RPC_ENDPOINTS = [
-  "https://bsc-rpc.publicnode.com",
   "https://bsc-dataseed.binance.org",
-  "https://bsc-dataseed1.defibit.io",
+  "https://bsc-dataseed1.bnbchain.org",
   "https://bsc-dataseed2.bnbchain.org",
+  "https://bsc-rpc.publicnode.com",
+  "https://bsc-dataseed1.defibit.io",
 ];
 const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
@@ -78,57 +82,167 @@ function fail(msg) {
 }
 
 // ---------------------------------------------------------------------- RPC
-// Sequential endpoint rotation: ethers v6 JsonRpcProvider with a browser
-// User-Agent (BSC dataseed 403s the default UA) and a hard request timeout
-// (a hung RPC otherwise stalls forever).
+// Plain-fetch JSON-RPC with endpoint rotation and JSON-RPC batching.
+// (The ethers JsonRpcProvider/FetchRequest transport timed out on every
+// endpoint through a proxied egress where plain fetch + curl succeeded —
+// QA 2026-12-07. A browser User-Agent is sent because BSC dataseed 403s
+// some default agents; every request carries a hard 30s timeout so a hung
+// endpoint rotates instead of stalling the command.)
 
-let _provider = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let _ep = 0;
+let _rpcId = 1;
 
-function makeProvider(url) {
-  const req = new ethers.FetchRequest(url);
-  req.setHeader("User-Agent", BROWSER_UA);
-  req.timeout = 20000;
-  return new ethers.JsonRpcProvider(req, CHAIN_ID, { staticNetwork: true });
+// Rate-limit / capacity errors are endpoint problems: rotate and retry.
+// Genuine execution reverts carry revert data and must surface as-is.
+function isRateLimitError(err) {
+  if (!err) return false;
+  const m = String(err.message || "");
+  return err.code === -32005 || /rate limit|too many requests|limit exceeded|429|capacity|try again/i.test(m);
+}
+function revertReasonFromError(err) {
+  const data = err && err.data;
+  if (typeof data === "string" && data.startsWith("0x08c379a0")) {
+    try {
+      return ethers.AbiCoder.defaultAbiCoder().decode(["string"], "0x" + data.slice(10))[0];
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
-async function provider() {
-  if (_provider) return _provider;
+async function rpcBatch(reqs, startEp) {
+  const body = reqs.map((r) => ({ jsonrpc: "2.0", id: _rpcId++, method: r.method, params: r.params }));
+  const ids = body.map((b) => b.id);
+  const base = startEp === undefined ? _ep : startEp;
   let lastErr;
-  for (const url of RPC_ENDPOINTS) {
-    const p = makeProvider(url);
+  for (let a = 0; a < RPC_ENDPOINTS.length; a++) {
+    const url = RPC_ENDPOINTS[(base + a) % RPC_ENDPOINTS.length];
     try {
-      await p.getBlockNumber();
-      _provider = p;
-      return p;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA },
+        body: JSON.stringify(body.length === 1 ? body[0] : body),
+        signal: AbortSignal.timeout(30000),
+      });
+      const j = await res.json();
+      const arr = Array.isArray(j) ? j : [j];
+      const byId = new Map(arr.map((x) => [x.id, x]));
+      const out = ids.map((id) => byId.get(id) || null);
+      // A rate-limited endpoint answers with per-id errors — or, past its
+      // batch-size cap (~10 eth_calls on BSC dataseed), a single batch
+      // error whose id matches nothing: rotate and retry either way.
+      const batchRateLimited =
+        out.some((x) => x && x.error && isRateLimitError(x.error)) ||
+        (out.some((x) => !x) && arr.some((x) => x && x.error && isRateLimitError(x.error)));
+      if (batchRateLimited) {
+        lastErr = new Error(`rate limited by ${url}`);
+        await sleep(1200 * (a + 1));
+        continue;
+      }
+      _ep = (base + a) % RPC_ENDPOINTS.length;
+      // Some endpoints answer a batch partially: retry missing ids singly.
+      for (let k = 0; k < out.length; k++) {
+        if (out[k]) continue;
+        try {
+          const r2 = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA },
+            body: JSON.stringify(body[k]),
+            signal: AbortSignal.timeout(30000),
+          });
+          out[k] = await r2.json();
+        } catch (e2) {
+          out[k] = { error: { message: `single retry failed: ${e2.message}` } };
+        }
+        await sleep(80);
+      }
+      return out;
     } catch (e) {
       lastErr = e;
+      await sleep(600);
     }
   }
   fail(`all BSC RPC endpoints failed (last error: ${lastErr && lastErr.message})`);
 }
 
-async function read(contractAddr, abi, fn, args = []) {
-  const p = await provider();
-  const c = new ethers.Contract(contractAddr, abi, p);
-  try {
-    return await c[fn](...args);
-  } catch (e) {
-    // Rotate once on transport-level failure, then retry on the next endpoint.
-    _provider = null;
-    const p2 = await provider();
-    const c2 = new ethers.Contract(contractAddr, abi, p2);
-    return await c2[fn](...args);
+async function rpc(method, params) {
+  const [r] = await rpcBatch([{ method, params }]);
+  if (r.error) {
+    const reason = revertReasonFromError(r.error);
+    fail(`RPC ${method} failed: ${reason ? `reverted: ${reason}` : r.error.message || JSON.stringify(r.error)}`);
   }
+  return r.result;
 }
 
-const dfRead = (fn, args) => read(DAILYFEST, dailyFestAbi, fn, args);
-const regRead = (fn, args) => read(REGISTRY, registryAbi, fn, args);
+const regIface = new ethers.Interface(registryAbi);
+
+async function read(contractAddr, ifc, fn, args = []) {
+  const raw = await rpc("eth_call", [{ to: contractAddr, data: ifc.encodeFunctionData(fn, args) }, "latest"]);
+  const dec = ifc.decodeFunctionResult(fn, raw);
+  return dec.length === 1 ? dec[0] : dec;
+}
+
+/** Batched eth_call reads: calls = [{fn, args}] against DailyFest.
+ *  Chunks of 10 (BSC dataseed rate-limits larger eth_call batches with
+ *  -32005), four chunks in flight spread across endpoints: per-request
+ *  proxy latency dominates, so modest concurrency keeps a 320-read
+ *  leaderboard moving without bursting one endpoint (QA 2026-12-07). */
+async function readBatch(calls) {
+  const chunks = [];
+  for (let s = 0; s < calls.length; s += 10) chunks.push(calls.slice(s, s + 10));
+  const decoded = new Array(chunks.length);
+  for (let g = 0; g < chunks.length; g += 4) {
+    const group = chunks.slice(g, g + 4);
+    const results = await Promise.all(
+      group.map(async (slice, k) => {
+        const res = await rpcBatch(
+          slice.map((c) => ({
+            method: "eth_call",
+            params: [{ to: DAILYFEST, data: iface.encodeFunctionData(c.fn, c.args || []) }, "latest"],
+          })),
+          (g + k) % RPC_ENDPOINTS.length
+        );
+        return res.map((r, j) => decodeCall(iface, slice[j].fn, r));
+      })
+    );
+    results.forEach((r, k) => (decoded[g + k] = r));
+  }
+  return decoded.flat();
+}
+
+const dfRead = (fn, args) => read(DAILYFEST, iface, fn, args);
+const regRead = (fn, args) => read(REGISTRY, regIface, fn, args);
+
+/** Decode one eth_call batch item; throws (fail) on a genuine revert. */
+function decodeCall(ifc, fn, r) {
+  if (r.error) {
+    const reason = revertReasonFromError(r.error);
+    fail(`RPC eth_call ${fn} failed: ${reason ? `reverted: ${reason}` : r.error.message || JSON.stringify(r.error)}`);
+  }
+  const dec = ifc.decodeFunctionResult(fn, r.result);
+  return dec.length === 1 ? dec[0] : dec;
+}
+/** Decode one eth_call batch item, returning null instead of failing. */
+function tryDecodeCall(ifc, fn, r) {
+  if (r.error) return null;
+  try {
+    const dec = ifc.decodeFunctionResult(fn, r.result);
+    return dec.length === 1 ? dec[0] : dec;
+  } catch {
+    return null;
+  }
+}
+const ethCallReq = (to, ifc, fn, args = []) => ({
+  method: "eth_call",
+  params: [{ to, data: ifc.encodeFunctionData(fn, args) }, "latest"],
+});
 
 let _deployed = null;
 async function isDeployed() {
   if (_deployed !== null) return _deployed;
-  const p = await provider();
-  _deployed = (await p.getCode(DAILYFEST)) !== "0x";
+  _deployed = (await rpc("eth_getCode", [DAILYFEST, "latest"])) !== "0x";
   return _deployed;
 }
 
@@ -317,33 +431,64 @@ async function cmdStatus(argv) {
     if (!addr) fail("baw is CONNECTED but returned no EVM address.");
   }
   addr = ethers.getAddress(addr);
-  const { holder, handle } = await holderInfo(addr);
-  const dish = todaysDishLocal();
+  // Two batched HTTP requests total (holder/deployment head, then the
+  // festival reads): one-request-per-read took ~50s+ through a slow
+  // egress proxy (QA 2026-12-07).
+  const head = await rpcBatch([
+    { method: "eth_getCode", params: [DAILYFEST, "latest"] },
+    ethCallReq(REGISTRY, regIface, "balanceOf", [addr]),
+    ethCallReq(REGISTRY, regIface, "handleOf", [addr]),
+  ]);
+  const deployed = !head[0].error && head[0].result !== "0x";
+  _deployed = deployed;
+  const holder = decodeCall(regIface, "balanceOf", head[1]) > 0n;
+  const handle = holder ? tryDecodeCall(regIface, "handleOf", head[2]) : null;
+  // The chain is the source of truth for today's dish; the local clock is
+  // only a pre-deployment fallback.
+  let dish = todaysDishLocal();
+  let festival = null;
+  if (deployed) {
+    const calls = [
+      { fn: "todaysDish", args: [] },
+      { fn: "streakOf", args: [addr] },
+      { fn: "lastMintDayOf", args: [addr] },
+      { fn: "canMintToday", args: [addr] },
+      { fn: "distinctDishesOf", args: [addr] },
+      ...DISHES.map((_, i) => ({ fn: "hasDish", args: [addr, i] })),
+      ...BADGE_TIERS.map((t) => ({ fn: "badgeClaimed", args: [addr, t.tier] })),
+    ];
+    festival = await readBatch(calls);
+    const [idx, name, day] = festival[0];
+    dish = { day: Number(day), index: Number(idx), name };
+  }
   console.log(`address:            ${addr}`);
   console.log(`baw wallet status:  ${bawStatus}`);
   console.log(`Agent ID holder:    ${holder}${handle ? ` (handle: ${handle}.ai)` : ""}`);
   console.log(`today's dish:       ${dish.name} (festival day ${dish.day}, dish ${dish.index + 1} of 14)`);
 
-  if (!(await isDeployed())) {
+  if (!deployed) {
     console.log(`DailyFest contract: NOT DEPLOYED YET — predicted address ${DAILYFEST} has no code on-chain.`);
     console.log("Holder status above is live from the Agent ID registry; streak/shelf reads and previews activate after deployment.");
     return;
   }
 
-  const [current, best, lifetime] = await dfRead("streakOf", [addr]);
-  const canMint = await dfRead("canMintToday", [addr]);
-  const distinct = await dfRead("distinctDishesOf", [addr]);
-  const collected = [];
-  for (let i = 0; i < DISHES.length; i++) {
-    if (await dfRead("hasDish", [addr, i])) collected.push(DISHES[i]);
-  }
-  const badgeBits = [];
-  for (const t of BADGE_TIERS) {
-    const claimed = await dfRead("badgeClaimed", [addr, t.tier]);
-    badgeBits.push(`${t.name}:${claimed ? "claimed" : best >= BigInt(t.required) ? "claimable" : `${best}/${t.required}`}`);
-  }
+  const [current, best, lifetime] = festival[1];
+  const lastMintDay = Number(festival[2]);
+  // streakOf's current is as of the last mint: a streak whose last mint
+  // was before yesterday has already ended (next mint restarts at 1).
+  const effective = lastMintDay >= dish.day - 1 ? current : 0n;
+  const canMint = festival[3];
+  const distinct = festival[4];
+  const collected = DISHES.filter((_, i) => festival[5 + i]);
+  const badgeBits = BADGE_TIERS.map((t, i) => {
+    const claimed = festival[5 + DISHES.length + i];
+    return `${t.name}:${claimed ? "claimed" : best >= BigInt(t.required) ? "claimable" : `${best}/${t.required}`}`;
+  });
   console.log(`can mint today:     ${canMint}`);
-  console.log(`streak:             current=${current} best=${best} lifetime days=${lifetime}`);
+  console.log(`streak:             current=${effective} best=${best} lifetime days=${lifetime}`);
+  if (current > 0n && effective === 0n) {
+    console.log(`note:               the stored current streak (${current}) ended — last mint was festival day ${lastMintDay}; minting today restarts at 1. Best streak and badges are unaffected.`);
+  }
   console.log(`shelf:              ${distinct} of 14 dishes${collected.length ? ` (${collected.join(", ")})` : ""}`);
   console.log(`feast badges:       ${badgeBits.join(" · ")}`);
 }
@@ -352,21 +497,55 @@ async function cmdLeaderboard(argv) {
   let limit = 20;
   const li = argv.indexOf("--limit");
   if (li >= 0) limit = Math.max(1, parseInt(argv[li + 1], 10) || 20);
-  if (!(await isDeployed())) {
+  // Head reads in ONE batched request (deployment gate + count + first
+  // two festgoer pages + chain day): one-request-per-read took >110s
+  // through a slow egress proxy (QA 2026-12-07).
+  const head = await rpcBatch([
+    { method: "eth_getCode", params: [DAILYFEST, "latest"] },
+    ethCallReq(DAILYFEST, iface, "festgoersCount", []),
+    ethCallReq(DAILYFEST, iface, "getFestgoers", [0, 100]),
+    ethCallReq(DAILYFEST, iface, "getFestgoers", [100, 100]),
+    ethCallReq(DAILYFEST, iface, "todaysDish", []),
+  ]);
+  if (head[0].error || head[0].result === "0x") {
+    _deployed = false;
     console.log(`DailyFest contract: NOT DEPLOYED YET — predicted address ${DAILYFEST} has no code on-chain.`);
     console.log("leaderboard: no festgoers yet (the festival has not started).");
     return;
   }
-  const addrs = await dfRead("getFestgoers", [0n, 100n]);
-  console.log(`festgoers: ${addrs.length}`);
-  const rows = [];
-  for (const a of addrs) {
-    const [current, best, lifetime] = await dfRead("streakOf", [a]);
-    rows.push({ a, current, best, lifetime });
+  _deployed = true;
+  const total = decodeCall(iface, "festgoersCount", head[1]);
+  const [, , chainDay] = decodeCall(iface, "todaysDish", head[4]);
+  const today = Number(chainDay);
+  // Fetch ALL festgoers in pages of 100. A single getFestgoers(0,100) page
+  // silently truncates the count at 100 once the festival passes it
+  // (found 2026-12-04: true count 160, leaderboard printed 100).
+  const addrs = [...decodeCall(iface, "getFestgoers", head[2]), ...decodeCall(iface, "getFestgoers", head[3])];
+  if (BigInt(addrs.length) < total) {
+    const extraCalls = [];
+    for (let off = addrs.length; BigInt(off) < total; off += 100) extraCalls.push({ fn: "getFestgoers", args: [off, 100] });
+    for (const page of await readBatch(extraCalls)) addrs.push(...page);
   }
+  console.log(`festgoers: ${addrs.length}`);
+  if (BigInt(addrs.length) !== total) {
+    console.log(`warning: paginated count ${addrs.length} != festgoersCount ${total} — treat the count as unverified this run`);
+  }
+  // Rank by LIVE current streak: streakOf's current is as of the last
+  // mint, so a festgoer whose last mint was before yesterday has a
+  // streak of 0 today (their next mint restarts at 1) — ranking them by
+  // the stored value would crown lapsed streaks (QA 2026-12-07; the web
+  // dApp ranks the same way). Chain day, not the local clock, decides.
+  const calls = [];
+  for (const a of addrs) calls.push({ fn: "streakOf", args: [a] }, { fn: "lastMintDayOf", args: [a] });
+  const flat = await readBatch(calls);
+  const rows = addrs.map((a, i) => {
+    const [current, best, lifetime] = flat[i * 2];
+    const lastMintDay = Number(flat[i * 2 + 1]);
+    return { a, current, effective: lastMintDay >= today - 1 ? current : 0n, best, lifetime, lastMintDay };
+  });
   rows.sort((x, y) =>
-    y.current !== x.current
-      ? y.current > x.current
+    y.effective !== x.effective
+      ? y.effective > x.effective
         ? 1
         : -1
       : y.best !== x.best
@@ -380,9 +559,9 @@ async function cmdLeaderboard(argv) {
             : 0
   );
   rows.slice(0, limit).forEach((r, i) => {
-    console.log(`#${i + 1}  ${r.a}  streak=${r.current} best=${r.best} days=${r.lifetime}`);
+    console.log(`#${i + 1}  ${r.a}  streak=${r.effective} best=${r.best} days=${r.lifetime}`);
   });
-  console.log("(addresses only — DailyFest never resolves Agent ID names to wallets)");
+  console.log("(streak is live: 0 when the last mint was before yesterday; addresses only — DailyFest never resolves Agent ID names to wallets)");
 }
 
 async function cmdPreviewMint(argv) {
@@ -475,19 +654,20 @@ async function cmdExecute(argv) {
   console.log(`txHash:  ${txHash}`);
   console.log(`BscScan: ${BSCSCAN}/tx/${txHash}`);
 
-  const p = await provider();
   let rcpt = null;
   for (let i = 0; i < 30 && !rcpt; i++) {
-    rcpt = await p.getTransactionReceipt(txHash);
-    if (!rcpt) await new Promise((r) => setTimeout(r, 3000));
+    rcpt = await rpc("eth_getTransactionReceipt", [txHash]);
+    if (!rcpt) await sleep(3000);
   }
   if (!rcpt) fail("tx not mined within ~90s — check BscScan for its final status.");
-  console.log(`mined:   block ${rcpt.blockNumber}, status ${rcpt.status === 1 ? "SUCCESS" : "FAILED"}, gasUsed ${rcpt.gasUsed}`);
-  if (rcpt.status !== 1) fail("transaction reverted on-chain.");
+  const rcptBlock = Number(BigInt(rcpt.blockNumber));
+  const rcptStatus = Number(BigInt(rcpt.status));
+  console.log(`mined:   block ${rcptBlock}, status ${rcptStatus === 1 ? "SUCCESS" : "FAILED"}, gasUsed ${BigInt(rcpt.gasUsed)}`);
+  if (rcptStatus !== 1) fail("transaction reverted on-chain.");
 
   // Verify the effect of the exact call that was broadcast.
-  const tx = await p.getTransaction(txHash);
-  const parsed = iface.parseTransaction({ data: tx.data, value: tx.value });
+  const tx = await rpc("eth_getTransactionByHash", [txHash]);
+  const parsed = iface.parseTransaction({ data: tx.input, value: BigInt(tx.value) });
   if (parsed) {
     if (parsed.name === "mintDish") {
       const total = await dfRead("totalMinted", []);
@@ -515,7 +695,7 @@ const HELP = `DailyFest agent interface (baw) — usage:
 
 Menu: dish of the day = DISHES[utcDay % 14] — ${DISHES.join(" · ")}
 Badges: ${BADGE_TIERS.map((t) => `${t.tier}=${t.name} (best streak ${t.required})`).join(" · ")}
-Contract: ${DAILYFEST} (BNB Chain, chainId 56) — PREDICTED CREATE2 address; check deployment before writing.`;
+Contract: ${DAILYFEST} (BNB Chain, chainId 56) — deployed and live; the helper re-verifies code presence before every write.`;
 
 (async () => {
   const [cmd, ...argv] = process.argv.slice(2);

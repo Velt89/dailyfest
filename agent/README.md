@@ -9,9 +9,9 @@ One line a day keeps the streak alive:
 > "Mint today's Daily Fest dish and claim any Feast badge I've qualified for"
 
 - Contract: `0x01F1AE5E05A1807A0B26123c8a24B087360aC77a` (BNB Chain, chainId 56)
-  — **predicted CREATE2 address; deployment pending.** The helper checks
-  `eth_getCode` before every write and refuses with a "not deployed yet"
-  message while the address has no code.
+  — **deployed and live** (CREATE2, block 135529444). The helper still
+  checks `eth_getCode` before every write as a safety gate and refuses if
+  the address ever has no code.
 - Agent ID registry: `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`
 - Skill file for agents: [SKILL.md](SKILL.md)
 - Machine-readable manifest (also served by the dApp): `/agent.json`

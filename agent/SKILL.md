@@ -36,11 +36,11 @@ agentic-wallet skill. It is designed to run as a one-line daily routine:
 for."*
 
 - Contract: `0x01F1AE5E05A1807A0B26123c8a24B087360aC77a` (BNB Chain, chainId 56)
-  — **predicted CREATE2 address** (salt `keccak256("velt.dailyfest.v1")`).
-  Before any write, check `eth_getCode` for that address: while it returns
-  `0x`, the festival has not started and the helper script will refuse all
-  previews with a "not deployed yet" message. Never preview or execute
-  against an address with no code.
+  — **deployed and live** (CREATE2, salt `keccak256("velt.dailyfest.v1")`,
+  block 135529444; Sourcify exact_match). The helper still checks
+  `eth_getCode` before every write as a safety gate: if it ever returns
+  `0x`, stop and refuse all previews. Never preview or execute against an
+  address with no code.
 - Agent ID registry: `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`
 - Helper script (run from the DailyFest repo root): `node agent/dailyfest.js …`
   (needs `npm install` at the repo root once, for ethers v6)
@@ -126,8 +126,9 @@ Every write goes through these steps, in order, with no shortcuts:
 - **Value is always 0.** DailyFest moves no funds; the contract has no
   payable functions. The user pays only BNB Chain gas from their own
   wallet. Never add a value, a token approval, or any extra call.
-- **Verify deployment before writing.** If `eth_getCode(contract)` is `0x`,
-  stop — the festival has not started.
+- **Verify deployment before writing.** The contract is deployed and live;
+  if `eth_getCode(contract)` ever returns `0x`, stop — do not write against
+  an address with no code.
 - **Never ask for or handle** seed phrases, private keys, pairing codes,
   passwords or session tokens. Pairing happens only in the user's Binance
   App.

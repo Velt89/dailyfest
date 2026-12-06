@@ -3,6 +3,7 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
+  fallback,
   http,
   type Address,
 } from "viem";
@@ -30,7 +31,36 @@ declare global {
   }
 }
 
-const publicClient = createPublicClient({ chain: CHAIN, transport: http() });
+// Explicit RPC fallbacks instead of viem's single default endpoint
+// (56.rpc.thirdweb.com): that endpoint is slow under load and caps
+// eth_getLogs at 1000 blocks, which silently broke the leaderboard,
+// stats and activity feed (QA 2026-12-07). Ordered fallback, no ranking,
+// so behaviour is deterministic; each transport retries once.
+const RPC_URLS = [
+  "https://bsc-rpc.publicnode.com",
+  "https://bsc-dataseed.binance.org",
+  "https://bsc-dataseed4.bnbchain.org",
+  "https://56.rpc.thirdweb.com",
+] as const;
+
+const publicClient = createPublicClient({
+  chain: CHAIN,
+  transport: fallback(
+    RPC_URLS.map((url) => http(url, { timeout: 15_000, retryCount: 1 })),
+    { rank: false }
+  ),
+});
+
+// eth_getLogs chunk size must stay under the strictest endpoint cap
+// (thirdweb: max 1000 blocks per request). 900 keeps every fallback valid.
+const LOG_CHUNK = 900n;
+
+// The contract stores the streak as of the last mint; a streak whose last
+// mint was before yesterday has already ended (the next mint restarts at
+// 1). The live "current streak" is therefore 0 for lapsed festgoers.
+function effectiveStreak(current: bigint, lastMintDay: bigint, today: number): bigint {
+  return lastMintDay >= BigInt(today - 1) ? current : 0n;
+}
 
 const dishMintedEvent = dailyFestAbi.find((x) => x.type === "event" && x.name === "DishMinted")!;
 const badgeClaimedEvent = dailyFestAbi.find((x) => x.type === "event" && x.name === "BadgeClaimed")!;
@@ -69,17 +99,20 @@ type ActivityRow =
   | { kind: "dish"; block: bigint; user: string; dishIndex: number; streak: bigint }
   | { kind: "badge"; block: bigint; user: string; tier: number };
 
-// Scan DishMinted logs for one user, forward-chunked from the start block.
-// Best-effort: returns whatever was found if a chunk fails.
-async function scanUserMintLogs(user: Address): Promise<MintLog[]> {
+// Scan DishMinted logs for one user, walking backwards from the latest
+// block in LOG_CHUNK steps. Stops early once `expected` logs (the user's
+// lifetime mint count) are found, so the earliest day per dish is exact.
+// Best-effort decoration for the shelf: returns whatever was found if a
+// chunk fails; shelf membership itself comes from hasDish reads.
+async function scanUserMintLogs(user: Address, expected: number): Promise<MintLog[]> {
+  if (expected <= 0) return [];
   const latest = await publicClient.getBlockNumber();
-  const CHUNK = 50_000n;
-  const MAX_CHUNKS = 40;
+  const MAX_CHUNKS = 3000;
   const out: MintLog[] = [];
-  let from = DAILYFEST_START_BLOCK;
+  let to = latest;
   let chunks = 0;
-  while (from <= latest && chunks < MAX_CHUNKS) {
-    const to = from + CHUNK - 1n > latest ? latest : from + CHUNK - 1n;
+  while (to >= DAILYFEST_START_BLOCK && out.length < expected && chunks < MAX_CHUNKS) {
+    const from = to - LOG_CHUNK + 1n < DAILYFEST_START_BLOCK ? DAILYFEST_START_BLOCK : to - LOG_CHUNK + 1n;
     try {
       const logs = await publicClient.getLogs({
         address: DAILYFEST_ADDRESS,
@@ -94,7 +127,8 @@ async function scanUserMintLogs(user: Address): Promise<MintLog[]> {
     } catch {
       break;
     }
-    from = to + 1n;
+    if (from === DAILYFEST_START_BLOCK) break;
+    to = from - 1n;
     chunks++;
   }
   return out;
@@ -102,15 +136,18 @@ async function scanUserMintLogs(user: Address): Promise<MintLog[]> {
 
 // Scan recent activity (both events), walking backwards from the latest
 // block until enough rows are found or the chunk budget runs out.
+// A failed chunk with zero rows collected is an error (the UI must say
+// "couldn't load", never the false "no mints yet"); partial rows are
+// returned as-is because they are truthful, just shorter.
 async function scanRecentActivity(want = 15): Promise<ActivityRow[]> {
   const latest = await publicClient.getBlockNumber();
-  const CHUNK = 10_000n;
-  const MAX_CHUNKS = 30;
+  const MAX_CHUNKS = 400;
   const rows: ActivityRow[] = [];
   let to = latest;
   let chunks = 0;
+  let failed = false;
   while (to >= DAILYFEST_START_BLOCK && rows.length < want && chunks < MAX_CHUNKS) {
-    const from = to - CHUNK + 1n < DAILYFEST_START_BLOCK ? DAILYFEST_START_BLOCK : to - CHUNK + 1n;
+    const from = to - LOG_CHUNK + 1n < DAILYFEST_START_BLOCK ? DAILYFEST_START_BLOCK : to - LOG_CHUNK + 1n;
     try {
       const [dishLogs, badgeLogs] = await Promise.all([
         publicClient.getLogs({
@@ -139,11 +176,15 @@ async function scanRecentActivity(want = 15): Promise<ActivityRow[]> {
         rows.push({ kind: "badge", block: l.blockNumber, user: l.args.user, tier: Number(l.args.tier) });
       }
     } catch {
+      failed = true;
       break;
     }
     if (from === DAILYFEST_START_BLOCK) break;
     to = from - 1n;
     chunks++;
+  }
+  if (failed && rows.length === 0) {
+    throw new Error("activity scan failed");
   }
   return rows.sort((a, b) => (b.block > a.block ? 1 : b.block < a.block ? -1 : 0)).slice(0, want);
 }
@@ -152,6 +193,7 @@ type MineState = {
   current: bigint;
   best: bigint;
   lifetime: bigint;
+  lastMintDay: bigint;
   canMint: boolean;
   distinct: bigint;
   shelf: boolean[];
@@ -159,7 +201,14 @@ type MineState = {
   badges: boolean[];
 };
 
-type LbRow = { address: string; current: bigint; best: bigint; lifetime: bigint };
+type LbRow = {
+  address: string;
+  current: bigint;
+  effective: bigint;
+  best: bigint;
+  lifetime: bigint;
+  lastMintDay: bigint;
+};
 
 export default function App() {
   const [account, setAccount] = useState<Address | null>(null);
@@ -169,13 +218,22 @@ export default function App() {
   const [error, setError] = useState<string>("");
 
   const [nowMs, setNowMs] = useState<number>(Date.now());
-  const today = utcDayNow();
-  const todayDishIdx = dishIndexForDay(today);
+  // The chain is the source of truth for today's dish; the local UTC clock
+  // is only the pre-load fallback (a skewed device clock must not show a
+  // dish the contract is not serving).
+  const [chainDish, setChainDish] = useState<{ index: number; day: number } | null>(null);
+  // Chain clock anchor: latest block timestamp + local fetch time, so the
+  // countdown ticks from chain time, not a possibly skewed device clock.
+  const [chainClock, setChainClock] = useState<{ tsMs: number; fetchedAtMs: number } | null>(null);
+  const today = chainDish ? chainDish.day : utcDayNow();
+  const todayDishIdx = chainDish ? chainDish.index : dishIndexForDay(today);
   const todayDish = DISHES[todayDishIdx];
   const nextMidnightMs = (today + 1) * 86400 * 1000;
-  const countdown = fmtCountdown(nextMidnightMs - nowMs);
+  const effectiveNowMs = chainClock ? chainClock.tsMs + (nowMs - chainClock.fetchedAtMs) : nowMs;
+  const countdown = fmtCountdown(nextMidnightMs - effectiveNowMs);
 
   const [stats, setStats] = useState<{ total: bigint; festgoers: bigint } | null>(null);
+  const [statsError, setStatsError] = useState(false);
   const [mine, setMine] = useState<MineState | null>(null);
   const [mineLoading, setMineLoading] = useState(false);
   const [mineError, setMineError] = useState(false);
@@ -199,7 +257,7 @@ export default function App() {
   const loadStats = useCallback(async () => {
     if (!DAILYFEST_DEPLOYED) return;
     try {
-      const [total, festgoers] = await Promise.all([
+      const [total, festgoers, dish] = await Promise.all([
         publicClient.readContract({
           address: DAILYFEST_ADDRESS,
           abi: dailyFestAbi,
@@ -210,10 +268,26 @@ export default function App() {
           abi: dailyFestAbi,
           functionName: "uniqueFestgoers",
         }),
+        publicClient.readContract({
+          address: DAILYFEST_ADDRESS,
+          abi: dailyFestAbi,
+          functionName: "todaysDish",
+        }),
       ]);
       setStats({ total, festgoers });
+      setChainDish({ index: Number(dish[0]), day: Number(dish[2]) });
+      setStatsError(false);
+      // Best-effort chain clock for the countdown; a failed block read
+      // must not take the totals down with it.
+      try {
+        const block = await publicClient.getBlock();
+        setChainClock({ tsMs: Number(block.timestamp) * 1000, fetchedAtMs: Date.now() });
+      } catch {
+        /* countdown falls back to the device clock */
+      }
     } catch {
-      /* stats are decorative; ignore failures */
+      // Surface the failure instead of silently dropping the totals line.
+      setStatsError(true);
     }
   }, []);
 
@@ -225,26 +299,66 @@ export default function App() {
     setLbLoading(true);
     setLbError(false);
     try {
-      const addrs = await publicClient.readContract({
+      // Paginate ALL festgoers: getFestgoers clamps limit to 100, so a
+      // single (0,100) read silently drops every festgoer past 100
+      // (160 festgoers on 2026-12-07; same bug fixed in the agent CLI
+      // on 2026-12-04, ported here).
+      const addrs: Address[] = [];
+      for (let off = 0n; ; off += 100n) {
+        const page = await publicClient.readContract({
+          address: DAILYFEST_ADDRESS,
+          abi: dailyFestAbi,
+          functionName: "getFestgoers",
+          args: [off, 100n],
+        });
+        addrs.push(...(page as Address[]));
+        if (page.length < 100) break;
+      }
+      // Effective ("live") streaks are judged against the CHAIN day, not
+      // the device clock: a skewed local clock must not keep a lapsed
+      // streak alive (or kill a live one) on the board.
+      const dish = await publicClient.readContract({
         address: DAILYFEST_ADDRESS,
         abi: dailyFestAbi,
-        functionName: "getFestgoers",
-        args: [0n, 100n],
+        functionName: "todaysDish",
       });
-      const rows = await Promise.all(
-        addrs.map(async (a) => {
-          const [current, best, lifetime] = await publicClient.readContract({
-            address: DAILYFEST_ADDRESS,
-            abi: dailyFestAbi,
-            functionName: "streakOf",
-            args: [a],
-          });
-          return { address: a as string, current, best, lifetime } as LbRow;
-        })
-      );
+      const todayNow = Number(dish[2]);
+      setChainDish({ index: Number(dish[0]), day: todayNow });
+      // Batched reads (10 at a time): a 160-wide Promise.all burst trips
+      // public-RPC rate limits and fails the whole board.
+      const rows: LbRow[] = [];
+      for (let s = 0; s < addrs.length; s += 10) {
+        const batch = await Promise.all(
+          addrs.slice(s, s + 10).map(async (a) => {
+            const [[current, best, lifetime], lastMintDay] = await Promise.all([
+              publicClient.readContract({
+                address: DAILYFEST_ADDRESS,
+                abi: dailyFestAbi,
+                functionName: "streakOf",
+                args: [a],
+              }),
+              publicClient.readContract({
+                address: DAILYFEST_ADDRESS,
+                abi: dailyFestAbi,
+                functionName: "lastMintDayOf",
+                args: [a],
+              }),
+            ]);
+            return {
+              address: a as string,
+              current,
+              effective: effectiveStreak(current, lastMintDay, todayNow),
+              best,
+              lifetime,
+              lastMintDay,
+            } as LbRow;
+          })
+        );
+        rows.push(...batch);
+      }
       rows.sort((x, y) =>
-        y.current !== x.current
-          ? y.current > x.current
+        y.effective !== x.effective
+          ? y.effective > x.effective
             ? 1
             : -1
           : y.best !== x.best
@@ -311,7 +425,7 @@ export default function App() {
         setMine(null);
         return;
       }
-      const [streakRes, canMint, distinct] = await Promise.all([
+      const [streakRes, canMint, distinct, lastMintDay] = await Promise.all([
         publicClient.readContract({
           address: DAILYFEST_ADDRESS,
           abi: dailyFestAbi,
@@ -328,6 +442,12 @@ export default function App() {
           address: DAILYFEST_ADDRESS,
           abi: dailyFestAbi,
           functionName: "distinctDishesOf",
+          args: [me],
+        }),
+        publicClient.readContract({
+          address: DAILYFEST_ADDRESS,
+          abi: dailyFestAbi,
+          functionName: "lastMintDayOf",
           args: [me],
         }),
       ]);
@@ -353,13 +473,14 @@ export default function App() {
           })
         );
       }
-      // Day each dish was first minted — from the user's own DishMinted logs.
+      // Day each dish was first minted — from the user's own DishMinted
+      // logs (backward scan, so keep the earliest day seen per dish).
       const dishDays: (bigint | null)[] = DISHES.map(() => null);
       try {
-        const logs = await scanUserMintLogs(me);
+        const logs = await scanUserMintLogs(me, Number(streakRes[2]));
         for (const l of logs) {
           const d = Number(l.dishIndex);
-          if (dishDays[d] === null) dishDays[d] = l.day;
+          if (dishDays[d] === null || l.day < dishDays[d]!) dishDays[d] = l.day;
         }
       } catch {
         /* shelf still renders from hasDish reads */
@@ -368,6 +489,7 @@ export default function App() {
         current: streakRes[0],
         best: streakRes[1],
         lifetime: streakRes[2],
+        lastMintDay,
         canMint,
         distinct,
         shelf,
@@ -385,6 +507,14 @@ export default function App() {
     loadStats();
     loadLeaderboard();
     loadActivity();
+    // Keep a page left open across the UTC midnight rollover truthful:
+    // refresh totals/dish, leaderboard and activity every minute.
+    const t = setInterval(() => {
+      loadStats();
+      loadLeaderboard();
+      loadActivity();
+    }, 60_000);
+    return () => clearInterval(t);
   }, [loadStats, loadLeaderboard, loadActivity]);
 
   useEffect(() => {
@@ -492,13 +622,17 @@ export default function App() {
     ? "Minting goes live when the DailyFest contract is deployed."
     : !account
       ? "Connect your wallet to mint today's dish."
-      : holder === false
-        ? "This wallet holds no Agent ID — only Agent ID holders can mint."
-        : mineLoading
-          ? "Checking your festival status…"
-          : mine && !mine.canMint
-            ? "You've already minted today's dish."
-            : "";
+      : holder === null
+        ? "Checking your Agent ID status…"
+        : holder === false
+          ? "This wallet holds no Agent ID — only Agent ID holders can mint."
+          : mineLoading
+            ? "Checking your festival status…"
+            : mineError
+              ? "Couldn't load your festival status — use Retry above, then mint."
+              : mine && !mine.canMint
+                ? "You've already minted today's dish."
+                : "";
 
   return (
     <div className="page">
@@ -516,12 +650,17 @@ export default function App() {
           </p>
         )}
         {error && <p className="error">{error}</p>}
-        {stats && (
+        {stats ? (
           <p className="meta">
             So far: {stats.festgoers.toString()} festgoers · {stats.total.toString()} dishes
             &amp; badges minted
           </p>
-        )}
+        ) : statsError ? (
+          <p className="meta">
+            Couldn't load festival totals.{" "}
+            <button onClick={() => loadStats()}>Retry</button>
+          </p>
+        ) : null}
       </header>
 
       <section>
@@ -721,10 +860,19 @@ export default function App() {
         ) : mine ? (
           <div className="card">
             <div className="row">
-              <span className="badge hot">Current streak: {mine.current.toString()}</span>
+              <span className="badge hot">
+                Current streak: {effectiveStreak(mine.current, mine.lastMintDay, today).toString()}
+              </span>
               <span className="badge">Best: {mine.best.toString()}</span>
               <span className="badge">Days at the fest: {mine.lifetime.toString()}</span>
             </div>
+            {mine.best > 0n &&
+              effectiveStreak(mine.current, mine.lastMintDay, today) === 0n && (
+                <p className="meta">
+                  Your streak ended — mint today's dish to start a new one at 1. Your best
+                  streak and badges are safe.
+                </p>
+              )}
             <div className="badge-grid">
               {BADGE_TIERS.map((t, i) => {
                 const claimed = mine.badges[i];
@@ -794,14 +942,15 @@ export default function App() {
                   <span className="badge hot">you</span>
                 )}
                 <span className="lb-stats">
-                  streak {r.current.toString()} · best {r.best.toString()} ·{" "}
+                  streak {r.effective.toString()} · best {r.best.toString()} ·{" "}
                   {r.lifetime.toString()} days
                 </span>
               </div>
             ))}
             <p className="meta">
-              Ranked by current streak, then best streak, then total days. Addresses only —
-              Daily Fest never looks up anyone's Agent ID name.
+              All {leaderboard.length} festgoers, ranked by live current streak (a streak
+              whose last mint was before yesterday has ended), then best streak, then total
+              days. Addresses only — Daily Fest never looks up anyone's Agent ID name.
             </p>
           </div>
         )}
